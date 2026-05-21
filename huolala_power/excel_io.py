@@ -7,7 +7,6 @@ from typing import Iterable
 
 from openpyxl import load_workbook
 from openpyxl.cell import Cell
-from openpyxl.styles import PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
@@ -24,9 +23,6 @@ REQUIRED_FIELDS = {
 }
 
 ADDRESS_ERROR_HEADER = "地址错误分析"
-ADDRESS_SUMMARY_SHEET = "地址不一致汇总"
-YELLOW_FILL = PatternFill(fill_type="solid", fgColor="FFF2CC")
-RED_FILL = PatternFill(fill_type="solid", fgColor="F4CCCC")
 
 
 def timestamped_output_path(excel_path: str | Path) -> Path:
@@ -78,7 +74,6 @@ def _combined_header(sheet: Worksheet, header_row: int, col: int) -> str:
 def _copy_header_style(source: Cell, target: Cell) -> None:
     if source.has_style:
         target.font = copy(source.font)
-        target.fill = copy(source.fill)
         target.border = copy(source.border)
         target.alignment = copy(source.alignment)
         target.number_format = source.number_format
@@ -152,65 +147,7 @@ def prepare_output_workbook(excel_path: str | Path, sheet_name: str | None, rule
         address_error_col=address_col,
         vehicle_columns=field_map.vehicle_columns,
     )
-    ensure_address_summary_sheet(workbook)
     return workbook, sheet, field_map
-
-
-def ensure_address_summary_sheet(workbook):
-    if ADDRESS_SUMMARY_SHEET in workbook.sheetnames:
-        del workbook[ADDRESS_SUMMARY_SHEET]
-    sheet = workbook.create_sheet(ADDRESS_SUMMARY_SHEET)
-    sheet.append(
-        [
-            "Excel行号",
-            "供应商名称",
-            "Excel发货地址",
-            "网页发货地址",
-            "发货地址相似度",
-            "Excel到货地址",
-            "网页到货地址",
-            "到货地址相似度",
-            "处理结果",
-            "人工复核建议",
-        ]
-    )
-    return sheet
-
-
-def append_address_mismatch(
-    workbook,
-    row_number: int,
-    supplier: str,
-    excel_from: str,
-    web_from: str,
-    from_score: float,
-    excel_to: str,
-    web_to: str,
-    to_score: float,
-    result: str,
-    advice: str,
-) -> None:
-    sheet = workbook[ADDRESS_SUMMARY_SHEET]
-    sheet.append(
-        [
-            row_number,
-            supplier,
-            excel_from,
-            web_from,
-            from_score,
-            excel_to,
-            web_to,
-            to_score,
-            result,
-            advice,
-        ]
-    )
-
-
-def mark_row(sheet: Worksheet, row_number: int, field_map: FieldMap, fill: PatternFill) -> None:
-    last_col = max(sheet.max_column, field_map.address_error_col or sheet.max_column)
-    for col in range(1, last_col + 1):
-        sheet.cell(row=row_number, column=col).fill = copy(fill)
 
 
 def row_values(sheet: Worksheet, row_number: int, field_map: FieldMap) -> dict[str, str]:
@@ -233,4 +170,3 @@ def should_process_cell(value: object, strategy: str) -> bool:
 def iter_target_rows(start_row: int, rows: int, max_row: int) -> Iterable[int]:
     end_row = min(max_row, start_row + rows - 1)
     return range(start_row, end_row + 1)
-

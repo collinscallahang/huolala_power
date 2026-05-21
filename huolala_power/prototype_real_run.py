@@ -8,11 +8,7 @@ from pathlib import Path
 from .address_match import address_similarity
 from .browser import HuolalaBrowser
 from .excel_io import (
-    RED_FILL,
-    YELLOW_FILL,
-    append_address_mismatch,
     iter_target_rows,
-    mark_row,
     prepare_output_workbook,
     row_values,
     should_process_cell,
@@ -21,7 +17,9 @@ from .excel_io import (
 from .models import RunArtifacts
 from .rules import load_vehicle_rules
 from .run_log import JsonlLogger, configure_text_logger
-from .text_utils import normalize_text
+
+
+ADDRESS_ANALYSIS_THRESHOLD = 0.8
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -61,6 +59,9 @@ def main(argv: list[str] | None = None) -> int:
 
     rules = load_vehicle_rules(args.rules)
     workbook, sheet, field_map = prepare_output_workbook(excel_path, args.sheet, rules)
+    if field_map.address_error_col is None:
+        raise RuntimeError("未能创建地址错误分析列")
+    address_error_col = field_map.address_error_col
     workbook.save(artifacts.output_excel)
 
     logger.info("输出 Excel: %s", artifacts.output_excel)
@@ -92,43 +93,42 @@ def main(argv: list[str] | None = None) -> int:
             supplier = values["supplier"]
             from_address = values["from_address"]
             to_address = values["to_address"]
+            sheet.cell(row=row_number, column=address_error_col, value=None)
             logger.info("开始处理行 %s 供应商=%s", row_number, supplier)
             jsonl.write("row_started", row_number=row_number, supplier=supplier)
 
             try:
-                if from_address != last_from_address:
+                if from_address != last_from_address or last_from_result is None:
                     logger.info("发货城市由网页根据发货地址自动识别，跳过发货城市下拉选择")
                     jsonl.write("departure_city_auto_detected", row_number=row_number, from_address=from_address)
-                    last_from_result = browser.fill_address("from", from_address)
+                    last_from_result = browser.fill_address("from", from_address, hint=supplier)
+                    if last_from_result.severity == "failed":
+                        raise RuntimeError(_address_failure_analysis("发货地址", last_from_result))
                     last_from_address = from_address
+                    logger.info("发货地址已选择，继续填写收货地址")
                 else:
-                    logger.info("发货地址未变化，复用上一行网页地址")
+                    logger.info("发货地址未变化，复用上一行已选地址")
 
-                if to_address != last_to_address:
+                if to_address != last_to_address or last_to_result is None:
                     last_to_result = browser.fill_address("to", to_address)
+                    if last_to_result.severity == "failed":
+                        raise RuntimeError(_address_failure_analysis("收货地址", last_to_result))
                     last_to_address = to_address
+                    logger.info("收货地址已选择，继续报价")
                 else:
-                    logger.info("到货地址未变化，复用上一行网页地址")
+                    logger.info("收货地址未变化，复用上一行已选地址")
 
                 if not last_from_result or not last_to_result:
                     raise RuntimeError("地址填写结果为空")
-                if last_from_result.severity != "ok" or last_to_result.severity != "ok":
-                    raise RuntimeError(f"地址推荐未通过自动选择阈值: 发={last_from_result.reason}; 收={last_to_result.reason}")
 
                 address_warning = _check_address_consistency(
-                    workbook,
-                    sheet,
-                    field_map,
-                    row_number,
-                    supplier,
                     from_address,
                     to_address,
                     last_from_result.final,
                     last_to_result.final,
                 )
                 if address_warning:
-                    sheet.cell(row=row_number, column=field_map.address_error_col, value=address_warning)
-                    mark_row(sheet, row_number, field_map, YELLOW_FILL)
+                    _append_error_analysis(sheet, row_number, address_error_col, address_warning)
 
                 distance_written = False
                 for vehicle in vehicles:
@@ -159,7 +159,12 @@ def main(argv: list[str] | None = None) -> int:
 
                     if quote is None:
                         target_cell.value = f"失败: {last_error[:120]}"
-                        target_cell.fill = RED_FILL
+                        _append_error_analysis(
+                            sheet,
+                            row_number,
+                            address_error_col,
+                            f"车型 {vehicle.header} 报价失败: {last_error[:180]}",
+                        )
                         continue
 
                     target_cell.value = quote.price
@@ -167,12 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                         sheet.cell(row=row_number, column=field_map.distance_col, value=quote.distance)
                         distance_written = True
                     if vehicle_warning:
-                        existing = sheet.cell(row=row_number, column=field_map.address_error_col).value or ""
-                        sheet.cell(
-                            row=row_number,
-                            column=field_map.address_error_col,
-                            value=(existing + "；" if existing else "") + vehicle_warning,
-                        )
+                        _append_error_analysis(sheet, row_number, address_error_col, vehicle_warning)
                     jsonl.write(
                         "vehicle_succeeded",
                         row_number=row_number,
@@ -187,8 +187,11 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 reason = str(exc)
                 logger.exception("行 %s 地址或报价流程失败", row_number)
-                sheet.cell(row=row_number, column=field_map.address_error_col, value=reason[:250])
-                mark_row(sheet, row_number, field_map, RED_FILL)
+                sheet.cell(row=row_number, column=address_error_col, value=reason[:1000])
+                for vehicle in vehicles:
+                    target_cell = sheet.cell(row=row_number, column=vehicle.column_index)
+                    if should_process_cell(target_cell.value, strategy):
+                        target_cell.value = f"失败: {reason[:120]}"
                 jsonl.write("row_failed", row_number=row_number, supplier=supplier, error=reason)
             finally:
                 workbook.save(artifacts.output_excel)
@@ -201,40 +204,84 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _append_error_analysis(sheet, row_number: int, column: int, message: str) -> None:
+    message = str(message or "").strip()
+    if not message:
+        return
+    cell = sheet.cell(row=row_number, column=column)
+    existing = str(cell.value).strip() if cell.value else ""
+    cell.value = f"{existing}；{message}" if existing else message
+
+
+def _short_text(value: object, limit: int = 90) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _format_candidate(candidate: dict[str, object], index: int) -> str:
+    text = _short_text(candidate.get("candidate") or candidate.get("text") or "", 70)
+    score = candidate.get("score")
+    score_part = f"相似度 {score:.2f}" if isinstance(score, (int, float)) else ""
+    reason = str(candidate.get("reason") or "").strip()
+    allowed = candidate.get("auto_select_allowed")
+    allowed_part = "可自动选" if allowed is True else "不可自动选" if allowed is False else ""
+    detail = "，".join(part for part in (score_part, allowed_part, reason) if part)
+    return f"{index}. {text}" + (f"（{detail}）" if detail else "")
+
+
+def _address_failure_analysis(label: str, result) -> str:
+    reason_text = str(result.reason or "")
+    parts = [
+        f"原因: {reason_text}",
+        f"原始地址: {_short_text(result.original, 120)}",
+        f"网页最终地址: {_short_text(result.final or '空', 120)}",
+        f"最终相似度: {result.score:.2f}",
+    ]
+    if result.selected:
+        parts.append(f"已尝试候选: {_short_text(result.selected, 120)}")
+
+    candidates = list(result.candidates or [])[:3]
+    if candidates:
+        parts.append("候选分析: " + "；".join(_format_candidate(item, index) for index, item in enumerate(candidates, 1)))
+    else:
+        parts.append("候选分析: 未读取到可点击候选项，可能是网页未返回推荐结果、候选下拉未被脚本识别，或输入框文本尚未被网页确认")
+
+    if "下拉列表仍未收起" in reason_text:
+        parts.append("判断: 下拉仍展开，脚本无法确认网页已真实选中候选地址；为避免用输入框临时文本报价，已中止本行")
+    elif "未点击候选地址" in reason_text:
+        parts.append("判断: 没有发生候选点击确认，当前规则不把输入框临时文本当作有效报价地址")
+    elif "没有推荐结果" in reason_text:
+        parts.append("判断: 货拉拉没有返回可选地址，需要人工换关键词或确认该地址")
+
+    return f"{label}未完成选择。分析：" + "；".join(parts)
+
+
+def _low_similarity_message(label: str, excel_value: str, web_value: str, score) -> str:
+    reason = score.reason or "相似度未达到 0.8，需要人工核对网页最终参与计价地址"
+    if not score.auto_select_allowed and score.reason:
+        reason = f"{reason}；推荐地址未满足自动选择约束"
+    return (
+        f"{label}相似度 {score.score:.2f} <= {ADDRESS_ANALYSIS_THRESHOLD:.2f}，需人工核对；"
+        f"Excel: {_short_text(excel_value, 100)}；网页: {_short_text(web_value, 100)}；原因: {reason}"
+    )
+
+
 def _check_address_consistency(
-    workbook,
-    sheet,
-    field_map,
-    row_number: int,
-    supplier: str,
     excel_from: str,
     excel_to: str,
     web_from: str,
     web_to: str,
 ) -> str:
-    from_score = address_similarity(excel_from, web_from).score
-    to_score = address_similarity(excel_to, web_to).score
-    from_match = normalize_text(excel_from) == normalize_text(web_from)
-    to_match = normalize_text(excel_to) == normalize_text(web_to)
-    if from_match and to_match:
-        return ""
-
-    result = "地址不一致 / 黄色嫌疑"
-    advice = "请人工核对网页最终参与计价地址"
-    append_address_mismatch(
-        workbook,
-        row_number,
-        supplier,
-        excel_from,
-        web_from,
-        from_score,
-        excel_to,
-        web_to,
-        to_score,
-        result,
-        advice,
-    )
-    return f"{result}: 发货相似度 {from_score:.2f}, 到货相似度 {to_score:.2f}"
+    from_score = address_similarity(excel_from, web_from)
+    to_score = address_similarity(excel_to, web_to)
+    messages: list[str] = []
+    if from_score.score <= ADDRESS_ANALYSIS_THRESHOLD:
+        messages.append(_low_similarity_message("发货地址", excel_from, web_from, from_score))
+    if to_score.score <= ADDRESS_ANALYSIS_THRESHOLD:
+        messages.append(_low_similarity_message("收货地址", excel_to, web_to, to_score))
+    return "；".join(messages)
 
 
 if __name__ == "__main__":

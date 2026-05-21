@@ -51,6 +51,7 @@ class QuoteSnapshot:
     price: float
     raw_distance_text: str
     raw_price_text: str
+    service: str = ""
 
 
 class HuolalaBrowser:
@@ -97,10 +98,8 @@ class HuolalaBrowser:
             except Exception as exc:
                 raise RuntimeError(f"连接浏览器调试端口失败，请确认 {self.cdp_url} 已启动且可访问") from exc
             self.context = self.browser.contexts[0] if self.browser.contexts else self.browser.new_context(viewport=None)
-            huolala_pages = [page for page in self.context.pages if "huolala.cn" in page.url]
-            self.page = huolala_pages[-1] if huolala_pages else (self.context.pages[-1] if self.context.pages else self.context.new_page())
-            if not ("huolala.cn" in self.page.url and "order-center/same-city" in self.page.url):
-                self.page.goto(HUOLALA_URL, wait_until="domcontentloaded", timeout=60000)
+            self.page = self._select_single_order_page()
+            self._open_order_page()
         else:
             self.context = self._playwright.chromium.launch_persistent_context(
                 user_data_dir=str(self.user_data_dir),
@@ -109,8 +108,8 @@ class HuolalaBrowser:
                 viewport=None,
                 args=["--start-maximized"],
             )
-            self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
-            self.page.goto(HUOLALA_URL, wait_until="domcontentloaded", timeout=60000)
+            self.page = self._select_single_order_page()
+            self._open_order_page()
         self.page.bring_to_front()
         self._log("browser_started", url=self.page.url, edge_path=str(self.edge_path), cdp_url=self.cdp_url)
 
@@ -124,6 +123,27 @@ class HuolalaBrowser:
             self.context.close()
         if self._playwright:
             self._playwright.stop()
+
+    def _select_single_order_page(self):
+        pages = list(self.context.pages)
+        huolala_pages = [page for page in pages if "huolala.cn" in page.url]
+        same_city_pages = [page for page in huolala_pages if "same-city" in page.url]
+        page = same_city_pages[0] if same_city_pages else huolala_pages[0] if huolala_pages else pages[0] if pages else None
+        if page is None:
+            page = self.context.new_page()
+
+        closed = []
+        for extra in huolala_pages:
+            if extra == page:
+                continue
+            try:
+                closed.append(extra.url)
+                extra.close()
+            except Exception as exc:
+                self._log("extra_order_page_close_failed", url=extra.url, error=str(exc))
+        if closed:
+            self._log("extra_order_pages_closed", count=len(closed), urls=closed)
+        return page
 
     def wait_for_login_confirmation(self, skip_prompt: bool = False) -> None:
         if skip_prompt:
@@ -152,6 +172,18 @@ class HuolalaBrowser:
                 self._log("order_page_wait_retry", error=str(exc), url=last_url)
             self.page.wait_for_timeout(2000)
         raise RuntimeError(f"等待同城下单页超时，仍未找到左侧发/收地址栏，当前 URL: {last_url}")
+
+    def reset_route_addresses(self) -> None:
+        self._clear_route_address_inputs()
+
+    def _open_order_page(self) -> None:
+        self.page.goto(HUOLALA_URL, wait_until="domcontentloaded", timeout=60000)
+        try:
+            self.page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception as exc:
+            self._log("order_page_networkidle_timeout", error=str(exc), url=self.page.url)
+        self.page.wait_for_timeout(1500)
+        self._clear_route_address_inputs()
 
     def select_departure_city(self, city: str) -> None:
         city = city.strip()
@@ -207,37 +239,52 @@ class HuolalaBrowser:
         self.page.wait_for_timeout(1200)
         self._log("departure_city_selected", city=city, selected=clicked)
 
-    def fill_address(self, kind: str, address: str) -> AddressFillResult:
+    def fill_address(self, kind: str, address: str, *, hint: str = "") -> AddressFillResult:
         if kind not in {"from", "to"}:
             raise ValueError("kind must be 'from' or 'to'")
 
+        try:
+            self.page.keyboard.press("Escape")
+            self.page.wait_for_timeout(250)
+        except Exception:
+            pass
         locator = self._route_address_input(kind)
         self._wait_for_page_unblocked()
         self._fill_locator(locator, address)
         self.page.wait_for_timeout(1200)
 
-        candidates = self.read_address_candidates()
-        selection = choose_best_address(address, candidates)
+        candidate_items = self._read_candidates_after_fill(kind, address, locator)
+        candidates = [item["text"] for item in candidate_items]
+        selection = choose_best_address(address, candidates, hint=hint)
         if selection.selected:
-            self._click_candidate(selection.selected.candidate)
-            self.page.wait_for_timeout(900)
+            item = self._find_candidate_item(candidate_items, selection.selected.candidate)
+            if item:
+                self._click_candidate_item(item)
+            else:
+                self._click_candidate(selection.selected.candidate)
+            confirmed = self._confirm_candidate_selection(kind, address, selection.selected.candidate)
+            if not confirmed:
+                self._log(
+                    "address_candidate_click_retry",
+                    kind=kind,
+                    selected=selection.selected.candidate,
+                    reason="first_click_not_confirmed",
+                )
+                candidate_items = self.read_address_candidate_items(kind, timeout_seconds=3)
+                item = self._find_candidate_item(candidate_items, selection.selected.candidate)
+                if item:
+                    self._click_candidate_item(item)
+                else:
+                    self._click_candidate(selection.selected.candidate)
+                self._confirm_candidate_selection(kind, address, selection.selected.candidate)
 
         final = self._read_final_route_address(kind)
         final_score = address_similarity(address, final) if final else None
         score = final_score.score if final_score else 0.0
-        dropdown_still_open = self._address_dropdown_visible()
+        dropdown_still_open = self._address_dropdown_visible(kind)
         severity = selection.severity
         reason = selection.reason
-        if not selection.selected and final_score and final_score.score >= 0.9 and final_score.auto_select_allowed:
-            severity = "ok"
-            reason = "网页最终地址已包含原地址，继续报价"
-            try:
-                self.page.keyboard.press("Escape")
-                self.page.wait_for_timeout(300)
-            except Exception:
-                pass
-            dropdown_still_open = self._address_dropdown_visible()
-        elif selection.selected and not final:
+        if selection.selected and not final:
             severity = "failed"
             reason = "已点击候选地址，但网页未确认选中"
         elif selection.selected and dropdown_still_open:
@@ -245,9 +292,19 @@ class HuolalaBrowser:
             reason = "已点击候选地址，但下拉列表仍未收起，网页未真实选中"
         elif selection.selected and final:
             score_after_click = address_similarity(selection.selected.candidate, final).score
+            original_after_click = address_similarity(address, final)
             if score_after_click < 0.8:
-                severity = "failed"
-                reason = f"点击候选后网页最终地址不匹配，选中项相似度 {score_after_click:.2f}"
+                severity = "suspect"
+                reason = f"点击候选后网页最终地址与候选项相似度偏低 {score_after_click:.2f}"
+            elif original_after_click.score < 0.8 or not original_after_click.auto_select_allowed:
+                severity = "suspect"
+                reason = f"已选择最符合候选地址；网页最终地址相似度 {original_after_click.score:.2f}: {original_after_click.reason}"
+        elif dropdown_still_open:
+            severity = "failed"
+            reason = "未从候选地址中完成选择，下拉列表仍未收起"
+        elif not selection.selected:
+            severity = "failed"
+            reason = "未点击候选地址，网页地址不能视为已确认"
         result = AddressFillResult(
             original=address,
             final=final,
@@ -271,6 +328,110 @@ class HuolalaBrowser:
         )
         return result
 
+    def _clear_route_address_inputs(self) -> None:
+        for _ in range(5):
+            if len(self._address_input_candidates()) >= 2:
+                break
+            self.page.wait_for_timeout(1000)
+
+        try:
+            self.page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+        cleared = []
+        for kind in ("from", "to"):
+            try:
+                locator = self._route_address_input(kind)
+                self._set_locator_value(locator, "")
+                locator.click(timeout=5000, force=True)
+                locator.press("Control+A", timeout=3000)
+                locator.press("Backspace", timeout=3000)
+                try:
+                    locator.fill("", timeout=3000, force=True)
+                except Exception:
+                    self._set_locator_value(locator, "")
+                self.page.keyboard.press("Escape")
+                self.page.wait_for_timeout(300)
+                cleared.append(kind)
+            except Exception as exc:
+                self._log("route_address_clear_failed", kind=kind, error=str(exc))
+        self.page.wait_for_timeout(800)
+        if self._route_address_inputs_dirty():
+            self._log("route_address_reset_reload", reason="清空后仍有地址值或下拉残留")
+            self.page.goto(HUOLALA_URL, wait_until="domcontentloaded", timeout=60000)
+            try:
+                self.page.wait_for_load_state("networkidle", timeout=10000)
+            except Exception:
+                pass
+            self.page.wait_for_timeout(1200)
+            for kind in ("from", "to"):
+                try:
+                    locator = self._route_address_input(kind)
+                    self._set_locator_value(locator, "")
+                    locator.press("Control+A", timeout=3000)
+                    locator.press("Backspace", timeout=3000)
+                    self.page.keyboard.press("Escape")
+                except Exception as exc:
+                    self._log("route_address_reload_clear_failed", kind=kind, error=str(exc))
+            self.page.wait_for_timeout(700)
+        self._log("route_address_inputs_cleared", kinds=cleared)
+
+    def _settle_after_address_fill(self) -> None:
+        self._wait_for_page_unblocked(timeout_seconds=8)
+        try:
+            self.page.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:
+            pass
+        self.page.wait_for_timeout(700)
+
+    def _confirm_candidate_selection(self, kind: str, original: str, selected_candidate: str) -> bool:
+        enter_sent = False
+        tab_sent = False
+        for _ in range(12):
+            self._settle_after_address_fill()
+            final = self._read_final_route_address(kind)
+            original_score = address_similarity(original, final) if final else None
+            selected_score = address_similarity(selected_candidate, final) if final else None
+            final_ok = bool(
+                final
+                and selected_score
+                and selected_score.score >= 0.8
+            )
+            dropdown_open = self._address_dropdown_visible(kind)
+            self._log(
+                "address_candidate_confirm_probe",
+                kind=kind,
+                final=final,
+                final_ok=final_ok,
+                dropdown_open=dropdown_open,
+                original_score=original_score.score if original_score else 0.0,
+                selected_score=selected_score.score if selected_score else 0.0,
+            )
+            if final_ok and not dropdown_open:
+                return True
+            if final_ok and dropdown_open:
+                self.page.keyboard.press("Escape")
+                self.page.wait_for_timeout(300)
+                if not self._address_dropdown_visible(kind):
+                    return True
+                self.page.keyboard.press("Tab")
+                self.page.wait_for_timeout(300)
+                if not self._address_dropdown_visible(kind):
+                    return True
+            elif not enter_sent:
+                self.page.keyboard.press("Enter")
+                enter_sent = True
+                self.page.wait_for_timeout(500)
+            elif not tab_sent:
+                self.page.keyboard.press("Tab")
+                tab_sent = True
+                self.page.wait_for_timeout(500)
+            else:
+                self.page.keyboard.press("Escape")
+                self.page.wait_for_timeout(400)
+        return False
+
     def _wait_for_page_unblocked(self, timeout_seconds: int = 15) -> None:
         deadline = time.time() + timeout_seconds
         while time.time() < deadline:
@@ -293,12 +454,18 @@ class HuolalaBrowser:
                 return
             self.page.wait_for_timeout(300)
 
-    def _fill_locator(self, locator, value: str) -> None:
+    def _fill_locator(self, locator, value: str, delay: int = 15) -> None:
         try:
+            self._set_locator_value(locator, "")
             locator.click(timeout=5000, force=True)
             locator.press("Control+A", timeout=3000)
             locator.press("Backspace", timeout=3000)
-            self.page.keyboard.type(value, delay=15)
+            try:
+                if locator.input_value(timeout=1000).strip():
+                    locator.fill("", timeout=3000, force=True)
+            except Exception:
+                self._set_locator_value(locator, "")
+            self.page.keyboard.type(value, delay=delay)
             return
         except Exception as exc:
             self._log("locator_type_fallback", error=str(exc), value=value)
@@ -327,13 +494,90 @@ class HuolalaBrowser:
             value,
         )
 
+    def _set_locator_value(self, locator, value: str) -> None:
+        locator.evaluate(
+            """
+            (el, value) => {
+              const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+              const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+              descriptor.set.call(el, value);
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+              el.focus();
+            }
+            """,
+            value,
+        )
+
     def read_address_candidates(self) -> list[str]:
+        return [item["text"] for item in self.read_address_candidate_items()]
+
+    def _read_candidates_after_fill(self, kind: str, address: str, locator) -> list[dict[str, Any]]:
+        candidate_items = self.read_address_candidate_items(kind, timeout_seconds=5)
+        if candidate_items:
+            return candidate_items
+
+        for attempt in range(1, 3):
+            self._log(
+                "address_candidates_retry",
+                kind=kind,
+                attempt=attempt,
+                reason="no_visible_address_candidate_rows",
+            )
+            try:
+                self.page.keyboard.press("Escape")
+                self.page.wait_for_timeout(250)
+                locator = self._route_address_input(kind)
+                self._fill_locator(locator, address, delay=45)
+                self.page.wait_for_timeout(1400 + attempt * 300)
+            except Exception as exc:
+                self._log("address_candidates_retry_type_failed", kind=kind, attempt=attempt, error=str(exc))
+            candidate_items = self.read_address_candidate_items(kind, timeout_seconds=5)
+            if candidate_items:
+                return candidate_items
+
+        if kind == "from":
+            self._log("address_candidates_retry_reload", kind=kind, reason="from_address_has_no_candidates")
+            self._open_order_page()
+            locator = self._route_address_input(kind)
+            self._fill_locator(locator, address, delay=45)
+            self.page.wait_for_timeout(1800)
+            candidate_items = self.read_address_candidate_items(kind, timeout_seconds=5)
+        return candidate_items
+
+    @staticmethod
+    def _find_candidate_item(candidate_items: list[dict[str, Any]], candidate_text: str) -> dict[str, Any] | None:
+        candidate_norm = re.sub(r"\s+", "", candidate_text or "")
+        return next(
+            (item for item in candidate_items if re.sub(r"\s+", "", item.get("text", "")) == candidate_norm),
+            None,
+        )
+
+    def read_address_candidate_items(
+        self,
+        kind: str | None = None,
+        timeout_seconds: int | float = 8,
+    ) -> list[dict[str, Any]]:
         candidates = []
-        deadline = time.time() + 5
+        deadline = time.time() + timeout_seconds
+        row_index = 0 if kind == "from" else 1 if kind == "to" else None
         while time.time() < deadline:
             candidates = self.page.evaluate(
             """
-            () => {
+            (rowIndex) => {
+              const visible = (el) => {
+                const rect = el.getBoundingClientRect();
+                const style = window.getComputedStyle(el);
+                return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+              };
+              let inputRect = null;
+              if (rowIndex !== null) {
+                const inputs = Array.from(document.querySelectorAll('input[placeholder*="选择省市区"]'))
+                  .filter(visible)
+                  .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+                if (inputs[rowIndex]) inputRect = inputs[rowIndex].getBoundingClientRect();
+              }
+              const rowSelector = '[class*="itemlists-row"], [class*="auto-complete-box"] [class*="row"], [class*="auto-complete-innerbox"] > div, .el-autocomplete-suggestion li, .el-popper li, .el-select-dropdown__item, .ant-select-item-option, [role="option"], .suggestion-item, .address-item, li';
               const selectors = [
                 '[class*="itemlists-row"]',
                 '[class*="auto-complete-box"] [class*="row"]',
@@ -349,31 +593,121 @@ class HuolalaBrowser:
               ];
               const seen = new Set();
               const out = [];
+              const stamp = `${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
+              let itemIndex = 0;
               for (const selector of selectors) {
                 for (const el of document.querySelectorAll(selector)) {
                   const rect = el.getBoundingClientRect();
                   const style = window.getComputedStyle(el);
                   if (rect.width <= 20 || rect.height <= 8 || style.visibility === 'hidden' || style.display === 'none') continue;
-                  const cls = String(el.className || '');
-                  const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+                  if (inputRect) {
+                    const nearVertically = rect.top >= inputRect.top - 60 && rect.top <= inputRect.top + 520;
+                    const nearHorizontally = rect.left <= inputRect.right + 420 && rect.right >= inputRect.left - 180;
+                    if (!nearVertically || !nearHorizontally) continue;
+                  }
+                  const clickNode = el.closest(rowSelector) || el;
+                  if (clickNode.querySelector && clickNode.querySelector('input, textarea')) continue;
+                  const clickRect = clickNode.getBoundingClientRect();
+                  const classParts = [];
+                  let classNode = clickNode;
+                  for (let i = 0; i < 4 && classNode; i += 1, classNode = classNode.parentElement) {
+                    classParts.push(String(classNode.className || ''));
+                  }
+                  const cls = classParts.join(' ');
+                  const text = (clickNode.innerText || clickNode.textContent || el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
                   if (!text || text.length < 2 || text.length > 220) continue;
-                  if (/下一步|地址识别|快车|用车时间/.test(text)) continue;
-                  if (!/[省市区县路街镇号园公司学校店村]/.test(text) && !/itemlists-row|auto-complete/.test(cls)) continue;
+                  if (/下一步|地址识别|快车|用车时间|订单配置|收藏司机|用车原由|地址簿管理|欢迎使用货拉拉|车型选择|货运路线|联系人|联系电话|地址备注|新增地点|号码保护|司机多|顺路车|一口价|到场快|价更低|需等待/.test(text)) continue;
+                  if (!/(省|市|区|县|镇|乡|路|街道|大道|号|园区|工业园|公司|工厂|学校|村|组|室|楼)/.test(text)) continue;
+                  if (!/itemlists-row|auto-complete|autocomplete|suggestion|address|option|select-dropdown|el-popper|ant-select/i.test(cls)) continue;
                   if (!seen.has(text)) {
                     seen.add(text);
-                    out.push(text);
+                    const id = `huolala-candidate-${stamp}-${itemIndex}`;
+                    itemIndex += 1;
+                    clickNode.setAttribute('data-huolala-candidate-id', id);
+                    out.push({
+                      id,
+                      text,
+                      className: cls,
+                      rect: {left: clickRect.left, top: clickRect.top, width: clickRect.width, height: Math.min(clickRect.height, 80)}
+                    });
                   }
                 }
               }
               return out.slice(0, 30);
             }
-            """
+            """,
+            row_index,
             )
             if candidates:
                 break
             self.page.wait_for_timeout(400)
         self._log("address_candidates", candidates=candidates)
         return candidates
+
+    def _click_candidate_item(self, item: dict[str, Any]) -> None:
+        selector = f'[data-huolala-candidate-id="{item["id"]}"]'
+        try:
+            locator = self.page.locator(selector).first
+            locator.scroll_into_view_if_needed(timeout=3000)
+            box = locator.bounding_box(timeout=3000)
+            if box:
+                target_text = locator.inner_text(timeout=2000).replace("\n", " ").strip()
+                x = box["x"] + min(28, max(6, box["width"] / 2))
+                y = box["y"] + min(max(8, box["height"] / 2), box["height"] - 4)
+                locator.click(
+                    timeout=3000,
+                    force=True,
+                    position={"x": x - box["x"], "y": y - box["y"]},
+                )
+                self.page.wait_for_timeout(250)
+                target = {
+                    "text": target_text,
+                    "rect": {"left": box["x"], "top": box["y"], "width": box["width"], "height": min(box["height"], 80)},
+                    "method": "locator-click",
+                }
+                self._log("address_candidate_item_clicked", target=target)
+                return
+        except Exception as exc:
+            self._log("address_candidate_mouse_click_failed", item=item, error=str(exc))
+
+        target = self.page.evaluate(
+            """
+            ({ id }) => {
+              const node = document.querySelector(`[data-huolala-candidate-id="${id}"]`);
+              if (!node) return null;
+              node.scrollIntoView({ block: 'center', inline: 'nearest' });
+              const rect = node.getBoundingClientRect();
+              const clientX = rect.left + Math.min(24, Math.max(4, rect.width / 2));
+              const clientY = rect.top + rect.height / 2;
+              const hit = document.elementFromPoint(clientX, clientY) || node;
+              const target = hit.closest('[class*="itemlists-row"], [class*="auto-complete-box"] [class*="row"], [class*="auto-complete-innerbox"] > div, li, [role="option"], .el-select-dropdown__item, .suggestion-item, .address-item') || hit || node;
+              for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mousemove', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                target.dispatchEvent(new MouseEvent(type, {
+                  bubbles: true,
+                  cancelable: true,
+                  view: window,
+                  clientX,
+                  clientY,
+                }));
+              }
+              return {
+                text: (target.innerText || target.textContent || node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim(),
+                rect: {left: rect.left, top: rect.top, width: rect.width, height: Math.min(rect.height, 80)},
+                method: 'js-events'
+              };
+            }
+            """,
+            {"id": item["id"]},
+        )
+        if target:
+            rect = target["rect"]
+            self.page.mouse.move(rect["left"] + rect["width"] / 2, rect["top"] + rect["height"] / 2)
+            self.page.mouse.down()
+            self.page.wait_for_timeout(80)
+            self.page.mouse.up()
+            self._log("address_candidate_item_clicked", target=target)
+        else:
+            self._click_candidate(item["text"])
 
     def select_vehicle(self, web_length: str, requirements: tuple[str, ...]) -> dict[str, Any]:
         self._click_text(web_length)
@@ -444,16 +778,20 @@ class HuolalaBrowser:
             if "计价中" in body or "计算中" in body:
                 self.page.wait_for_timeout(800)
                 continue
+            if "接口请求超时" in body:
+                raise RuntimeError("货拉拉接口请求超时，未读取报价，避免使用旧报价")
             distance_text = self._extract_labeled_text(body, "总里程")
             price_text = self._extract_labeled_text(body, "运费一口价")
             distance = parse_total_distance(distance_text)
             price = parse_fixed_price(price_text)
             if distance is not None and price is not None:
+                service = self._read_selected_quote_service()
                 snapshot = QuoteSnapshot(
                     distance=distance,
                     price=price,
                     raw_distance_text=distance_text,
                     raw_price_text=price_text,
+                    service=service,
                 )
                 self._log("quote_read", **asdict(snapshot))
                 return snapshot
@@ -467,14 +805,16 @@ class HuolalaBrowser:
         index = 0 if kind == "from" else 1
         chosen = candidates[index]
         self._log("route_address_input_selected", kind=kind, candidate=chosen, all_candidates=candidates)
-        return self.page.locator("input, textarea").nth(chosen["index"])
+        if chosen.get("id"):
+            return self.page.locator(f'input[data-huolala-route-input-id="{chosen["id"]}"]').first
+        return self.page.locator("input").nth(chosen["index"])
 
     def _address_input_candidates(self) -> list[dict[str, Any]]:
         raw = self.page.evaluate(
             """
             () => {
               const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 1600;
-              const inputs = Array.from(document.querySelectorAll('input, textarea'));
+              const inputs = Array.from(document.querySelectorAll('input'));
               const rows = [];
               function aroundText(el) {
                 let text = '';
@@ -503,10 +843,12 @@ class HuolalaBrowser:
                 if (/货运路线/.test(joined)) score += 40;
                 if (/地址识别/.test(joined)) score -= 300;
                 if (/联系人|联系电话|地址备注/.test(joined)) score -= 180;
-                if (el.tagName === 'TEXTAREA') score -= 120;
                 if (rect.left > viewportWidth * 0.65) score -= 120;
                 score -= Math.floor(rect.left / 30);
+                const id = `route-${Date.now()}-${index}`;
+                el.setAttribute('data-huolala-route-input-id', id);
                 rows.push({
+                  id,
                   index,
                   score,
                   type,
@@ -538,21 +880,62 @@ class HuolalaBrowser:
         except Exception:
             return ""
 
-    def _address_dropdown_visible(self) -> bool:
+    def _route_address_inputs_dirty(self) -> bool:
+        try:
+            state = self.page.evaluate(
+                """
+                () => {
+                  const visible = (el) => {
+                    const rect = el.getBoundingClientRect();
+                    const style = window.getComputedStyle(el);
+                    return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+                  };
+                  const values = Array.from(document.querySelectorAll('input[placeholder*="选择省市区"]'))
+                    .filter(visible)
+                    .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)
+                    .slice(0, 2)
+                    .map((el) => (el.value || '').trim());
+                  return { values };
+                }
+                """
+            )
+            return any(state.get("values", [])) or self._address_dropdown_visible("from") or self._address_dropdown_visible("to")
+        except Exception:
+            return False
+
+    def _address_dropdown_visible(self, kind: str | None = None) -> bool:
         try:
             return bool(
                 self.page.evaluate(
                     """
-                    () => {
+                    (rowIndex) => {
+                      const visible = (el) => {
+                        const rect = el.getBoundingClientRect();
+                        const style = window.getComputedStyle(el);
+                        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+                      };
+                      let inputRect = null;
+                      if (rowIndex !== null) {
+                        const inputs = Array.from(document.querySelectorAll('input[placeholder*="选择省市区"]'))
+                          .filter(visible)
+                          .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+                        if (inputs[rowIndex]) inputRect = inputs[rowIndex].getBoundingClientRect();
+                      }
                       const nodes = Array.from(document.querySelectorAll('[class*="itemlists-row"], [class*="auto-complete-box"], [class*="auto-complete-innerbox"]'));
                       return nodes.some((node) => {
                         const rect = node.getBoundingClientRect();
                         const style = window.getComputedStyle(node);
                         const text = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (inputRect) {
+                          const nearVertically = rect.top >= inputRect.top - 40 && rect.top <= inputRect.top + 520;
+                          const nearHorizontally = rect.left <= inputRect.right + 420 && rect.right >= inputRect.left - 180;
+                          if (!nearVertically || !nearHorizontally) return false;
+                        }
                         return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden' && text.length > 4;
                       });
                     }
-                    """
+                    """,
+                    0 if kind == "from" else 1 if kind == "to" else None,
                 )
             )
         except Exception:
@@ -686,6 +1069,58 @@ class HuolalaBrowser:
             self.page.get_by_text(text, exact=True).first.click(timeout=5000)
         except Exception:
             self.page.get_by_text(text, exact=False).first.click(timeout=5000)
+
+    def _read_selected_quote_service(self) -> str:
+        try:
+            return str(
+                self.page.evaluate(
+                    """
+                    () => {
+                      const serviceNames = ['特快', '快车', '顺路车', '用户出价'];
+                      const serviceSet = new Set(serviceNames);
+                      const cards = [];
+                      const nodes = Array.from(document.querySelectorAll('div, label, section, li, article'));
+                      const isBlue = (color) => {
+                        const match = String(color || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+                        if (!match) return false;
+                        const r = Number(match[1]);
+                        const g = Number(match[2]);
+                        const b = Number(match[3]);
+                        return b > 140 && b > r + 30 && b > g + 10;
+                      };
+                      for (const node of nodes) {
+                        const rect = node.getBoundingClientRect();
+                        const style = window.getComputedStyle(node);
+                        if (rect.width <= 80 || rect.height <= 40) continue;
+                        if (rect.width > 460 || rect.height > 220) continue;
+                        if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity || 1) === 0) continue;
+                        const text = (node.innerText || node.textContent || '').replace(/\\s+/g, ' ').trim();
+                        if (!/一口价\\s*\\d+(?:\\.\\d+)?\\s*元?/.test(text)) continue;
+                        const matched = serviceNames.filter((name) => text.replace(/\\s+/g, '').includes(name));
+                        if (matched.length !== 1 || !serviceSet.has(matched[0])) continue;
+                        let score = 0;
+                        const input = node.querySelector('input[type="radio"], input[type="checkbox"]');
+                        if (input && input.checked) score += 20;
+                        const aria = node.getAttribute('aria-checked') || node.getAttribute('aria-selected');
+                        if (aria === 'true') score += 10;
+                        let classNode = node;
+                        for (let i = 0; i < 4 && classNode; i += 1, classNode = classNode.parentElement) {
+                          const cls = String(classNode.className || '');
+                          if (/selected|active|checked|is-checked|is-active/i.test(cls)) score += 5;
+                        }
+                        if (isBlue(style.borderTopColor) || isBlue(style.borderRightColor) || isBlue(style.borderBottomColor) || isBlue(style.borderLeftColor) || isBlue(style.outlineColor)) score += 8;
+                        if (String(style.boxShadow || '').includes('rgb') && isBlue(style.boxShadow)) score += 3;
+                        cards.push({ service: matched[0], score, area: rect.width * rect.height, text });
+                      }
+                      cards.sort((a, b) => (b.score - a.score) || (a.area - b.area));
+                      if (!cards.length || cards[0].score <= 0) return '';
+                      return cards[0].service;
+                    }
+                    """
+                )
+            )
+        except Exception:
+            return ""
 
     def _set_requirement_checked(self, name: str, desired: bool) -> None:
         name = self._canonical_requirement(name)

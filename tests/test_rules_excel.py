@@ -3,9 +3,11 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import PatternFill
 
-from huolala_power.excel_io import identify_fields
+from huolala_power.excel_io import ADDRESS_ERROR_HEADER, ensure_address_error_column, identify_fields
+from huolala_power.prototype_real_run import _check_address_consistency
 from huolala_power.rules import load_vehicle_rules, match_vehicle_rule
 
 
@@ -34,6 +36,42 @@ class RulesAndExcelTests(unittest.TestCase):
     def test_identify_fields_on_f3_sample(self) -> None:
         self._assert_sample("样本 - F3.xlsx", 61)
 
+    def test_adds_plain_error_column_only(self) -> None:
+        rules = load_vehicle_rules(RULES)
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.append(["供应商名称", "发货地址", "距离", "到货地址", "厢式货车&飞翼车 9.6"])
+        sheet.cell(row=1, column=3).fill = PatternFill(fill_type="solid", fgColor="FFF2CC")
+
+        field_map = identify_fields(sheet, rules)
+        address_error_col = ensure_address_error_column(sheet, field_map)
+
+        self.assertNotIn("地址不一致汇总", workbook.sheetnames)
+        error_header = sheet.cell(row=field_map.header_row, column=address_error_col)
+        self.assertEqual(error_header.value, ADDRESS_ERROR_HEADER)
+        self.assertIsNone(error_header.fill.fill_type)
+
+    def test_high_similarity_address_keeps_error_analysis_empty(self) -> None:
+        message = _check_address_consistency(
+            "上海市闵行区测试路1号",
+            "上海市闵行区测试路2号",
+            "上海市闵行区测试路1号",
+            "上海市闵行区测试路2号",
+        )
+
+        self.assertEqual(message, "")
+
+    def test_low_similarity_address_writes_error_analysis(self) -> None:
+        message = _check_address_consistency(
+            "上海市闵行区测试路1号",
+            "上海市闵行区测试路2号",
+            "北京市朝阳区建国路99号",
+            "上海市闵行区测试路2号",
+        )
+
+        self.assertIn("发货地址相似度", message)
+        self.assertIn("需人工核对", message)
+
     def _assert_sample(self, filename: str, expected_rows: int) -> None:
         path = SAMPLE_DIR / filename
         if not path.exists():
@@ -56,4 +94,3 @@ class RulesAndExcelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
