@@ -1,0 +1,12 @@
+[project]
+name = "huolala-power"
+version = "0.1.0"
+description = "Huolala batch quote prototype runner"
+requires-python = ">=3.10"
+dependencies = [
+    "openpyxl>=3.1.0",
+    "playwright>=1.40.0",
+]
+
+[project.scripts]
+huolala-power-prototype = "huolala_power.prototype_real_run:main"

@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+dist/
+build/
+logs/*.log
+logs/*.jsonl
+logs/*.png
+*_货拉拉报价结果_*.xlsx
