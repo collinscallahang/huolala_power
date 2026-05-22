@@ -322,14 +322,14 @@ async function pollJob() {
 
 function renderJob(job) {
   const progress = job.progress || {};
-  const percent = Number(progress.percent || 0);
+  const percent = clampPercent(progress.percent);
   const isRunning = job.status === "running";
   const isPaused = job.status === "paused";
+  const isTerminal = ["succeeded", "failed", "cancelled"].includes(job.status);
   els.progressBar.style.width = `${percent}%`;
-  els.progressLabel.textContent =
-    isRunning || isPaused
-      ? `${progress.saved_rows || 0}/${progress.rows || 0}${isPaused ? "（已暂停）" : ""}`
-      : statusText(job.status);
+  els.progressBar.classList.toggle("has-progress", percent > 0);
+  els.progressBar.title = `${formatPercent(percent)}%`;
+  els.progressLabel.textContent = formatProgressLabel(progress, percent, job.status);
   els.savedRows.textContent = progress.saved_rows || 0;
   els.quoteCount.textContent = progress.quote_count || 0;
   els.failedRows.textContent = progress.failed_rows || 0;
@@ -347,12 +347,60 @@ function renderJob(job) {
     els.resultExcel.value = state.resultPath;
     els.openResult.disabled = false;
     els.openFolder.disabled = false;
+  } else if (isTerminal) {
+    els.resultExcel.value = job.status === "succeeded" ? "结果文件路径未识别，请查看实时日志" : "任务未生成结果文件";
+    els.openResult.disabled = true;
+    els.openFolder.disabled = true;
   }
   const text = formatActivityLog(job.activity_log, job.stderr_tail, job.stdout_tail, job.error);
   if (text) {
     els.logOutput.textContent = text;
     els.logOutput.scrollTop = els.logOutput.scrollHeight;
   }
+}
+
+function clampPercent(value) {
+  const number = Number(value || 0);
+  if (!Number.isFinite(number)) return 0;
+  return Math.max(0, Math.min(100, number));
+}
+
+function formatPercent(value) {
+  const number = clampPercent(value);
+  return Number.isInteger(number) ? String(number) : number.toFixed(1);
+}
+
+function formatProgressLabel(progress, percent, status) {
+  const rows = Number(progress.rows || 0);
+  const saved = Number(progress.saved_rows || 0);
+  const quotes = Number(progress.quote_count || 0);
+  const currentIndex = Number(progress.current_row_index || 0);
+  const running = ["running", "paused"].includes(status);
+
+  if (status === "succeeded") {
+    return `已完成，已保存 ${saved}/${rows || saved} 行，${formatPercent(percent || 100)}%`;
+  }
+  if (status === "failed") {
+    return `运行失败，已保存 ${saved}/${rows || saved} 行，${formatPercent(percent)}%`;
+  }
+  if (status === "cancelled") {
+    return `已停止，已保存 ${saved}/${rows || saved} 行，${formatPercent(percent)}%`;
+  }
+  if (!running) return statusText(status);
+
+  const parts = [];
+  if (currentIndex && rows) {
+    parts.push(`正在第 ${currentIndex}/${rows} 行`);
+  }
+  parts.push(`已保存 ${saved}/${rows || 0} 行`);
+  parts.push(`${formatPercent(percent)}%`);
+  if (quotes) {
+    parts.push(`已读取 ${quotes} 个报价`);
+  }
+  if (status === "paused") {
+    parts.push("已暂停");
+  }
+  return parts.join("，");
 }
 
 function formatActivityLog(activityLog, stderrTail, stdoutTail, error) {
@@ -491,7 +539,9 @@ async function openPath(path, mode) {
 function resetProgress() {
   state.resultPath = "";
   els.progressBar.style.width = "0";
-  els.progressLabel.textContent = "准备浏览器";
+  els.progressBar.classList.remove("has-progress");
+  els.progressBar.title = "0%";
+  els.progressLabel.textContent = "准备打开浏览器";
   els.savedRows.textContent = "0";
   els.quoteCount.textContent = "0";
   els.failedRows.textContent = "0";
