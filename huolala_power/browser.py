@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import time
 from dataclasses import asdict, dataclass
@@ -11,6 +12,8 @@ from .parsers import parse_fixed_price, parse_total_distance
 
 
 HUOLALA_URL = "https://bfe-epc-web-v.huolala.cn/#/order-center/same-city?from=menu"
+HUOLALA_ORIGIN = "https://bfe-epc-web-v.huolala.cn"
+ROOT = Path(os.environ.get("HUOLALA_POWER_DATA_DIR") or Path(__file__).resolve().parents[1])
 EDGE_PATHS = (
     Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
     Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
@@ -66,7 +69,7 @@ class HuolalaBrowser:
         jsonl=None,
     ):
         self.edge_path = edge_path or find_edge_path()
-        self.user_data_dir = user_data_dir or Path.home() / ".huolala_power" / "browser_profile"
+        self.user_data_dir = user_data_dir or ROOT / ".runtime" / "browser_profile"
         self.cdp_url = cdp_url
         self.keep_open = keep_open
         self.logger = logger
@@ -91,13 +94,17 @@ class HuolalaBrowser:
             raise RuntimeError("缺少 playwright，请先安装 requirements.txt") from exc
 
         self.user_data_dir.mkdir(parents=True, exist_ok=True)
-        self._playwright = sync_playwright().start()
+        try:
+            self._playwright = sync_playwright().start()
+        except PermissionError as exc:
+            raise RuntimeError("浏览器启动被 Windows 拒绝访问，请关闭旧服务后重新启动工具。") from exc
         if self.cdp_url:
             try:
                 self.browser = self._playwright.chromium.connect_over_cdp(self.cdp_url, timeout=10000)
             except Exception as exc:
                 raise RuntimeError(f"连接浏览器调试端口失败，请确认 {self.cdp_url} 已启动且可访问") from exc
             self.context = self.browser.contexts[0] if self.browser.contexts else self.browser.new_context(viewport=None)
+            self._prepare_browser_context()
             self.page = self._select_single_order_page()
             self._open_order_page()
         else:
@@ -106,12 +113,26 @@ class HuolalaBrowser:
                 executable_path=str(self.edge_path),
                 headless=False,
                 viewport=None,
-                args=["--start-maximized"],
+                args=[
+                    "--start-maximized",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-notifications",
+                ],
             )
+            self._prepare_browser_context()
             self.page = self._select_single_order_page()
             self._open_order_page()
         self.page.bring_to_front()
         self._log("browser_started", url=self.page.url, edge_path=str(self.edge_path), cdp_url=self.cdp_url)
+
+    def _prepare_browser_context(self) -> None:
+        try:
+            self.context.grant_permissions(["geolocation", "notifications"], origin=HUOLALA_ORIGIN)
+            self.context.set_geolocation({"latitude": 31.8206, "longitude": 117.2272})
+            self._log("browser_permissions_prepared", origin=HUOLALA_ORIGIN)
+        except Exception as exc:
+            self._log("browser_permissions_prepare_failed", error=str(exc))
 
     def close(self) -> None:
         if self.cdp_url:
@@ -145,8 +166,15 @@ class HuolalaBrowser:
             self._log("extra_order_pages_closed", count=len(closed), urls=closed)
         return page
 
-    def wait_for_login_confirmation(self, skip_prompt: bool = False) -> None:
+    def wait_for_login_confirmation(self, skip_prompt: bool = False, confirm_file: Path | None = None) -> None:
         if skip_prompt:
+            return
+        if confirm_file is not None:
+            confirm_file.parent.mkdir(parents=True, exist_ok=True)
+            self._log("login_waiting_for_web_confirmation", confirm_file=str(confirm_file))
+            while not confirm_file.exists():
+                self.page.wait_for_timeout(1000)
+            self._log("login_confirmed_by_web", confirm_file=str(confirm_file))
             return
         print("请在打开的 Edge 中人工登录货拉拉，并确认停留在企业版同城下单页。完成后回到这里按 Enter 继续。")
         input()
@@ -177,13 +205,15 @@ class HuolalaBrowser:
         self._clear_route_address_inputs()
 
     def _open_order_page(self) -> None:
+        current_url = self.page.url or ""
+        if "huolala.cn" in current_url and "same-city" in current_url:
+            self._log("order_page_reused", url=current_url)
+            self.page.wait_for_timeout(1000)
+            return
+
+        self._log("order_page_navigate", from_url=current_url, to_url=HUOLALA_URL)
         self.page.goto(HUOLALA_URL, wait_until="domcontentloaded", timeout=60000)
-        try:
-            self.page.wait_for_load_state("networkidle", timeout=15000)
-        except Exception as exc:
-            self._log("order_page_networkidle_timeout", error=str(exc), url=self.page.url)
         self.page.wait_for_timeout(1500)
-        self._clear_route_address_inputs()
 
     def select_departure_city(self, city: str) -> None:
         city = city.strip()
@@ -358,13 +388,7 @@ class HuolalaBrowser:
                 self._log("route_address_clear_failed", kind=kind, error=str(exc))
         self.page.wait_for_timeout(800)
         if self._route_address_inputs_dirty():
-            self._log("route_address_reset_reload", reason="清空后仍有地址值或下拉残留")
-            self.page.goto(HUOLALA_URL, wait_until="domcontentloaded", timeout=60000)
-            try:
-                self.page.wait_for_load_state("networkidle", timeout=10000)
-            except Exception:
-                pass
-            self.page.wait_for_timeout(1200)
+            self._log("route_address_clear_still_dirty", reason="清空后仍有地址值或下拉残留，跳过整页刷新")
             for kind in ("from", "to"):
                 try:
                     locator = self._route_address_input(kind)
@@ -373,7 +397,7 @@ class HuolalaBrowser:
                     locator.press("Backspace", timeout=3000)
                     self.page.keyboard.press("Escape")
                 except Exception as exc:
-                    self._log("route_address_reload_clear_failed", kind=kind, error=str(exc))
+                    self._log("route_address_second_clear_failed", kind=kind, error=str(exc))
             self.page.wait_for_timeout(700)
         self._log("route_address_inputs_cleared", kinds=cleared)
 
@@ -537,12 +561,7 @@ class HuolalaBrowser:
                 return candidate_items
 
         if kind == "from":
-            self._log("address_candidates_retry_reload", kind=kind, reason="from_address_has_no_candidates")
-            self._open_order_page()
-            locator = self._route_address_input(kind)
-            self._fill_locator(locator, address, delay=45)
-            self.page.wait_for_timeout(1800)
-            candidate_items = self.read_address_candidate_items(kind, timeout_seconds=5)
+            self._log("address_candidates_no_reload", kind=kind, reason="from_address_has_no_candidates")
         return candidate_items
 
     @staticmethod

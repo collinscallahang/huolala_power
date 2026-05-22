@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>货拉拉批量报价工具</title>
+    <link rel="stylesheet" href="/assets/styles.css?v=20260522-2" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <h1>货拉拉批量报价工具</h1>
+          <p>选择 Excel，登录企业版同城下单页，批量读取总里程和运费一口价。</p>
+        </div>
+        <div class="status-strip">
+          <span id="jobState" class="badge-ok">就绪</span>
+          <span id="rulesStatus">规则：-</span>
+        </div>
+      </section>
+
+      <section class="workflow">
+        <section class="panel file-panel">
+          <div class="panel-title">
+            <strong>1. 选择 Excel</strong>
+            <span id="sheetSummary">工作表：-</span>
+          </div>
+          <div class="file-tools">
+            <button id="chooseExcel" class="primary">添加 Excel</button>
+            <input id="filePicker" type="file" accept=".xlsx,.xlsm" hidden />
+            <label>
+              <span>当前文件</span>
+              <input id="excelPath" list="sampleFiles" autocomplete="off" />
+              <datalist id="sampleFiles"></datalist>
+            </label>
+            <button id="previewButton">识别字段</button>
+          </div>
+        </section>
+      </section>
+
+      <section class="panel preview-panel">
+        <div class="panel-title">
+          <strong>字段识别预览</strong>
+          <span id="dataSummary">等待识别</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>类型</th>
+                <th>Excel列</th>
+                <th>表头</th>
+                <th>识别结果 / 规则</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody id="previewRows">
+              <tr><td class="empty" colspan="5">请选择 Excel 并点击“识别字段”</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="control-row">
+        <label>
+          <span>复跑策略</span>
+          <select id="strategy">
+            <option value="all" selected>全部重跑</option>
+            <option value="only_blank">只补空白</option>
+            <option value="failed">只重跑失败</option>
+          </select>
+        </label>
+        <label>
+          <span>起始行</span>
+          <input id="startRow" type="number" min="1" value="3" />
+        </label>
+        <label>
+          <span>行数</span>
+          <input id="rowCount" type="number" min="1" value="10" />
+        </label>
+        <label>
+          <span>车型数</span>
+          <input id="maxVehicles" type="number" min="1" placeholder="全部" />
+        </label>
+        <button id="runButton" class="primary">开始</button>
+        <button id="pauseButton" disabled>暂停</button>
+        <button id="cancelButton" disabled>停止</button>
+      </section>
+
+      <section class="panel progress-panel">
+        <div class="panel-title">
+          <strong>实时进度</strong>
+          <span id="jobId">无任务</span>
+        </div>
+        <div class="progress-layout">
+          <div class="progress-wrap">
+            <div class="progress"><span id="progressBar"></span></div>
+            <span id="progressLabel">未开始</span>
+          </div>
+          <div class="stats">
+            <div><span>当前行号</span><strong id="currentRow">-</strong></div>
+            <div><span>当前供应商</span><strong id="currentSupplier">-</strong></div>
+            <div><span>当前车型</span><strong id="currentVehicle">-</strong></div>
+            <div><span>已保存行</span><strong id="savedRows">0</strong></div>
+            <div><span>报价次数</span><strong id="quoteCount">0</strong></div>
+            <div><span>失败行</span><strong id="failedRows">0</strong></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="bottom-grid">
+        <section class="panel sample-panel">
+          <div class="panel-title">
+            <strong>数据预览</strong>
+            <span id="sampleSummary">全部数据</span>
+          </div>
+          <div class="table-wrap small">
+            <table>
+              <thead>
+                <tr>
+                  <th>行</th>
+                  <th>供应商</th>
+                  <th>发货地址</th>
+                  <th>到货地址</th>
+                </tr>
+              </thead>
+              <tbody id="sampleRows">
+                <tr><td class="empty" colspan="4">等待字段识别</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel result-panel">
+          <div class="panel-title">
+            <strong>结果文件</strong>
+            <span id="logMeta">实时</span>
+          </div>
+          <div class="result-tools">
+            <label>
+              <span>结果文件</span>
+              <input id="resultExcel" readonly value="任务完成后会显示结果文件" />
+            </label>
+            <button id="openResult" disabled>查看结果文件</button>
+            <button id="openFolder" disabled>打开结果目录</button>
+          </div>
+        </section>
+      </section>
+
+      <section class="panel log-panel">
+        <div class="panel-title">
+          <strong>实时日志</strong>
+          <span>按操作流程显示地址、车型、路程、价格和异常</span>
+        </div>
+        <pre id="logOutput"></pre>
+      </section>
+    </main>
+
+    <div id="loginModal" class="modal hidden">
+      <div class="modal-box">
+        <strong>货拉拉页面已打开</strong>
+        <p>请在弹出的货拉拉企业版页面完成登录，并确认停留在同城下单页。登录完成后回到这里继续。</p>
+        <div class="modal-actions">
+          <button id="confirmLoginButton" class="primary">已成功登录，继续</button>
+          <button id="cancelLoginButton">停止任务</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="/assets/app.js?v=20260522-13"></script>
+  </body>
+</html>

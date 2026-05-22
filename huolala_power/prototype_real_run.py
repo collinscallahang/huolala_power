@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -20,20 +22,27 @@ from .run_log import JsonlLogger, configure_text_logger
 
 
 ADDRESS_ANALYSIS_THRESHOLD = 0.8
+ROOT = Path(os.environ.get("HUOLALA_POWER_DATA_DIR") or Path(__file__).resolve().parents[1])
+BUNDLE_ROOT = Path(getattr(sys, "_MEIPASS", ROOT))
+DEFAULT_RULES = ROOT / "config" / "vehicle_rules.csv"
+if not DEFAULT_RULES.exists():
+    DEFAULT_RULES = BUNDLE_ROOT / "config" / "vehicle_rules.csv"
+DEFAULT_USER_DATA_DIR = ROOT / ".runtime" / "browser_profile"
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="货拉拉真实网页报价原型验证脚本")
     parser.add_argument("--excel", required=True, help="输入 Excel 文件")
     parser.add_argument("--sheet", default=None, help="工作表名称；默认使用活动工作表")
-    parser.add_argument("--rules", default="config/vehicle_rules.csv", help="车型规则 CSV")
+    parser.add_argument("--rules", default=str(DEFAULT_RULES), help="车型规则 CSV")
     parser.add_argument("--start-row", type=int, default=3, help="起始数据行")
     parser.add_argument("--rows", type=int, default=10, help="处理行数")
     parser.add_argument("--strategy", choices=("only_blank", "all", "failed"), default="only_blank")
     parser.add_argument("--max-vehicles", type=int, default=None, help="每行最多处理几个匹配车型")
-    parser.add_argument("--user-data-dir", default=str(Path.home() / ".huolala_power" / "browser_profile"))
+    parser.add_argument("--user-data-dir", default=str(DEFAULT_USER_DATA_DIR))
     parser.add_argument("--cdp-url", default=None, help="连接已启动的 Edge remote debugging 地址，例如 http://127.0.0.1:9222")
     parser.add_argument("--ready-timeout", type=int, default=300, help="等待同城下单页左侧发/收地址栏出现的秒数")
+    parser.add_argument("--login-confirm-file", default=None, help="网页端确认登录的信号文件")
     parser.add_argument("--keep-open", dest="keep_open", action="store_true", default=True)
     parser.add_argument("--close-browser", dest="keep_open", action="store_false")
     parser.add_argument("--no-login-prompt", action="store_true", help="跳过人工登录确认提示")
@@ -42,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def create_artifacts(excel_path: Path) -> RunArtifacts:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_dir = Path("logs")
+    log_dir = ROOT / "logs"
     return RunArtifacts(
         output_excel=timestamped_output_path(excel_path),
         text_log=log_dir / f"prototype_real_run_{stamp}.log",
@@ -85,8 +94,10 @@ def main(argv: list[str] | None = None) -> int:
         logger=logger,
         jsonl=jsonl,
     ) as browser:
-        browser.wait_for_login_confirmation(skip_prompt=args.no_login_prompt)
+        confirm_file = Path(args.login_confirm_file) if args.login_confirm_file else None
+        browser.wait_for_login_confirmation(skip_prompt=args.no_login_prompt, confirm_file=confirm_file)
         browser.wait_until_order_page_ready(timeout_seconds=args.ready_timeout)
+        browser.reset_route_addresses()
 
         for row_number in iter_target_rows(args.start_row, args.rows, sheet.max_row):
             values = row_values(sheet, row_number, field_map)
@@ -96,6 +107,18 @@ def main(argv: list[str] | None = None) -> int:
             sheet.cell(row=row_number, column=address_error_col, value=None)
             logger.info("开始处理行 %s 供应商=%s", row_number, supplier)
             jsonl.write("row_started", row_number=row_number, supplier=supplier)
+            pending_vehicles = [
+                vehicle
+                for vehicle in vehicles
+                if should_process_cell(sheet.cell(row=row_number, column=vehicle.column_index).value, strategy)
+            ]
+
+            if not pending_vehicles:
+                logger.info("行 %s 当前策略=%s，无待报价车型，跳过地址填写和车型选择", row_number, strategy)
+                jsonl.write("row_skipped_no_pending_vehicle", row_number=row_number, supplier=supplier, strategy=strategy)
+                workbook.save(artifacts.output_excel)
+                logger.info("行 %s 已保存", row_number)
+                continue
 
             try:
                 if from_address != last_from_address or last_from_result is None:
@@ -131,11 +154,8 @@ def main(argv: list[str] | None = None) -> int:
                     _append_error_analysis(sheet, row_number, address_error_col, address_warning)
 
                 distance_written = False
-                for vehicle in vehicles:
+                for vehicle in pending_vehicles:
                     target_cell = sheet.cell(row=row_number, column=vehicle.column_index)
-                    if not should_process_cell(target_cell.value, strategy):
-                        continue
-
                     logger.info("行 %s 车型 %s 开始报价", row_number, vehicle.header)
                     quote = None
                     last_error = ""
@@ -168,6 +188,13 @@ def main(argv: list[str] | None = None) -> int:
                         continue
 
                     target_cell.value = quote.price
+                    logger.info(
+                        "报价成功：行 %s，车型=%s，总里程=%s，运费一口价=%s",
+                        row_number,
+                        vehicle.header,
+                        quote.distance,
+                        quote.price,
+                    )
                     if not distance_written and (strategy == "all" or not sheet.cell(row=row_number, column=field_map.distance_col).value):
                         sheet.cell(row=row_number, column=field_map.distance_col, value=quote.distance)
                         distance_written = True
@@ -259,11 +286,11 @@ def _address_failure_analysis(label: str, result) -> str:
 
 
 def _low_similarity_message(label: str, excel_value: str, web_value: str, score) -> str:
-    reason = score.reason or "相似度未达到 0.8，需要人工核对网页最终参与计价地址"
+    reason = score.reason or "相似度低于 0.8，需要人工核对网页最终参与计价地址"
     if not score.auto_select_allowed and score.reason:
         reason = f"{reason}；推荐地址未满足自动选择约束"
     return (
-        f"{label}相似度 {score.score:.2f} <= {ADDRESS_ANALYSIS_THRESHOLD:.2f}，需人工核对；"
+        f"{label}相似度 {score.score:.2f} < {ADDRESS_ANALYSIS_THRESHOLD:.2f}，需人工核对；"
         f"Excel: {_short_text(excel_value, 100)}；网页: {_short_text(web_value, 100)}；原因: {reason}"
     )
 
@@ -277,9 +304,9 @@ def _check_address_consistency(
     from_score = address_similarity(excel_from, web_from)
     to_score = address_similarity(excel_to, web_to)
     messages: list[str] = []
-    if from_score.score <= ADDRESS_ANALYSIS_THRESHOLD:
+    if from_score.score < ADDRESS_ANALYSIS_THRESHOLD:
         messages.append(_low_similarity_message("发货地址", excel_from, web_from, from_score))
-    if to_score.score <= ADDRESS_ANALYSIS_THRESHOLD:
+    if to_score.score < ADDRESS_ANALYSIS_THRESHOLD:
         messages.append(_low_similarity_message("收货地址", excel_to, web_to, to_score))
     return "；".join(messages)
 

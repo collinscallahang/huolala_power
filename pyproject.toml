@@ -10,3 +10,5 @@ dependencies = [
 
 [project.scripts]
 huolala-power-prototype = "huolala_power.prototype_real_run:main"
+huolala-power-web = "huolala_power.web_server:main"
+huolala-power-local = "huolala_power.local_app:main"

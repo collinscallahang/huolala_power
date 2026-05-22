@@ -1,54 +1,123 @@
 # huolala_power
 
-货拉拉批量报价工具的真实网页原型验证版。当前阶段只提供命令行脚本，用来验证 Excel 识别、左侧发/收地址栏填写、推荐地址相似度选择、车型切换、`总里程` 和 `运费一口价` 读取、结果 Excel 写回和日志记录。
+货拉拉批量报价工具，用于在 Windows 本机批量读取 Excel、打开货拉拉企业版同城下单页、查询总里程和运费一口价，并把结果写回 Excel 副本。
 
-## 安装依赖
+工具只查询路程和报价，不点击下一步，不下单，不保存货拉拉账号密码。
+
+## 普通用户怎么用
+
+1. 打开 GitHub Releases。
+2. 下载 `huolala_power.exe`。
+3. 把 exe 放到一个可写目录，例如桌面上的 `huolala_power` 文件夹。
+4. 双击运行 `huolala_power.exe`，工具会自动打开本地页面。
+5. 点击“添加 Excel”，选择待报价文件。
+6. 检查字段识别和数据预览。
+7. 选择复跑策略，然后点击“开始”。
+8. 工具会自动打开货拉拉企业版网页；请在网页里手动登录。
+9. 登录完成后回到工具页面，点击“已成功登录，继续”。
+10. 工具会接管网页逐行查询报价。完成后点击“查看结果文件”打开生成的 Excel。
+
+## 下载哪个文件
+
+普通用户只需要下载 Release 里的：
+
+```text
+huolala_power.exe
+```
+
+不需要下载源码 zip，不需要安装 Python，也不需要使用命令行。
+
+## Excel 要求
+
+工具会自动识别不同版式 Excel，不要求固定列位置。必须能识别这些字段：
+
+- `供应商名称`
+- `发货地址`
+- `到货地址`
+- `距离`
+- `车型`
+
+车型报价列会根据 `config/vehicle_rules.csv` 里的规则匹配。只有匹配到规则并且启用的车型列才会处理。
+
+## 运行结果
+
+- 不覆盖原 Excel。
+- 在原 Excel 所在目录生成带时间戳的结果副本。
+- 尽量保留原 Excel 的样式、合并单元格、字体、边框和填充色。
+- 价格写回对应车型列。
+- 路程/距离每行只写一次。
+- 地址相似度低于 `0.8`、地址无推荐、车型选择失败、报价读取失败等问题会写入“地址错误分析”或日志。
+
+## 货拉拉网页规则
+
+- 固定打开企业版同城下单页：
+
+```text
+https://bfe-epc-web-v.huolala.cn/#/order-center/same-city?from=menu
+```
+
+- 用户手动登录，工具不保存账号密码。
+- 只填写左侧货运路线里的发货/收货地址栏。
+- 不点击右侧“地址识别”。
+- 保持默认用车时间和快车。
+- 不点击下一步，不下单。
+- 运行结束后默认不关闭货拉拉网页，方便人工复核。
+
+## 暂停和停止
+
+- “暂停”是临时中止当前批量流程。
+- 点击“继续”后会从当前任务继续跑。
+- “停止”是终止整个任务，停止后需要重新点击“开始”。
+
+## 本机生成的目录
+
+exe 同目录下会生成这些运行数据：
+
+- `uploads/`：上传的 Excel 和结果副本。
+- `logs/`：运行日志。
+- `.runtime/`：浏览器运行配置。
+
+这些目录可以在确认不需要历史结果后手动删除。
+
+## 开发运行
+
+安装依赖：
 
 ```powershell
 python -m pip install -r requirements.txt
-```
-
-如果本机还没有 Playwright 驱动，先执行：
-
-```powershell
 python -m playwright install chromium
 ```
 
-原型会优先使用系统 Edge：
+启动本地网页工具：
+
+```powershell
+python -m huolala_power.local_app
+```
+
+只启动 Web 服务：
+
+```powershell
+python -m huolala_power.web_server --host 127.0.0.1 --port 8766
+```
+
+运行测试：
+
+```powershell
+python -m unittest discover -s tests -q
+```
+
+## 打包 exe
+
+项目使用 PyInstaller 打包单文件 exe。推荐命令：
+
+```powershell
+python -m PyInstaller --noconfirm --clean --onefile --name huolala_power --distpath release_single --workpath build_single --specpath build_single --runtime-tmpdir . --add-data "huolala_power/web;huolala_power/web" --add-data "config;config" --collect-all playwright --hidden-import greenlet huolala_power/local_app.py
+```
+
+生成文件：
 
 ```text
-C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe
+release_single/huolala_power.exe
 ```
 
-## 运行真实网页原型
-
-```powershell
-python -m huolala_power.prototype_real_run --excel "D:\codex\auto_input2.0\input\样本 - F4.xlsx" --start-row 3 --rows 10 --strategy only_blank
-```
-
-浏览器打开后，人工登录货拉拉企业版并停留在同城下单页，然后回到命令行按 Enter。脚本不会保存账号密码；网页登录态 Cookie 会保存在：
-
-```text
-%USERPROFILE%\.huolala_power\browser_profile
-```
-
-默认运行结束后不关闭浏览器，便于人工复核。需要自动关闭时加：
-
-```powershell
---close-browser
-```
-
-## 输出
-
-- 原 Excel 不会被覆盖。
-- 结果文件生成在原 Excel 同目录，文件名为 `原文件名_货拉拉报价结果_YYYYMMDD_HHMMSS.xlsx`。
-- 普通日志和 JSONL 日志生成在 `logs/`。
-- 地址不一致会标黄，并写入 `地址不一致汇总` 工作表。
-- 地址失败会标红，并在 `地址错误分析` 列记录原因。
-
-## 测试
-
-```powershell
-python -m unittest discover -s tests
-```
-
+发布到 GitHub Release 时，只上传这个 exe 给普通用户下载即可。

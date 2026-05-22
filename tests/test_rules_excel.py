@@ -13,7 +13,7 @@ from huolala_power.rules import load_vehicle_rules, match_vehicle_rule
 
 ROOT = Path(__file__).resolve().parents[1]
 RULES = ROOT / "config" / "vehicle_rules.csv"
-SAMPLE_DIR = Path(r"D:\codex\auto_input2.0\input")
+SAMPLE_DIR = ROOT / "samples"
 
 
 class RulesAndExcelTests(unittest.TestCase):
