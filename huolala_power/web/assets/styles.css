@@ -284,9 +284,14 @@ tr:hover td {
   transition: width 0.2s ease;
 }
 
+.progress span.has-progress {
+  min-width: 8px;
+}
+
 #progressLabel {
-  color: var(--muted);
+  color: var(--text);
   font-size: 13px;
+  font-weight: 600;
 }
 
 .stats {

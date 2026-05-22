@@ -13,6 +13,7 @@ LOCAL_URL = f"http://127.0.0.1:{PORT}/"
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_stdio()
     argv = list(sys.argv[1:] if argv is None else argv)
     configure_runtime_root()
 
@@ -29,6 +30,14 @@ def main(argv: list[str] | None = None) -> int:
     from huolala_power.web_server import main as web_main
 
     return web_main(["--host", "127.0.0.1", "--port", str(PORT)])
+
+
+def configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 
 def configure_runtime_root() -> Path:

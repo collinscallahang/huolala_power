@@ -435,7 +435,10 @@ def preview_payload(payload: dict[str, Any]) -> dict[str, Any]:
     rules = load_vehicle_rules(rules_path)
     workbook = load_workbook(excel, data_only=False)
     sheet = workbook[sheet_name] if sheet_name else workbook.active
-    field_map = identify_fields(sheet, rules)
+    try:
+        field_map = identify_fields(sheet, rules)
+    except ValueError as exc:
+        raise UserFacingError(f"字段识别失败：{exc}") from exc
     sample_rows = []
     for row_number in range(field_map.data_start_row, sheet.max_row + 1):
         values = row_values(sheet, row_number, field_map)
@@ -627,6 +630,7 @@ def run_job(job: WebJob) -> None:
 
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         with open(job.stdout_log, "w", encoding="utf-8") as stdout, open(job.stderr_log, "w", encoding="utf-8") as stderr:
             job.process = subprocess.Popen(
                 command,
@@ -637,7 +641,9 @@ def run_job(job: WebJob) -> None:
                 env=env,
             )
             job.return_code = job.process.wait()
-        job.result_excel = parse_result_path(Path(job.stdout_log), Path(job.stderr_log))
+        result_excel = parse_result_path(Path(job.stdout_log), Path(job.stderr_log))
+        if result_excel:
+            job.result_excel = result_excel
         if job.status != "cancelled":
             job.status = "succeeded" if job.return_code == 0 else "failed"
     except Exception as exc:
@@ -810,6 +816,7 @@ def job_payload(job_id: str) -> dict[str, Any]:
 
 
 def detailed_job(job: WebJob) -> dict[str, Any]:
+    refresh_result_path(job)
     payload = public_job(job)
     payload["progress"] = parse_progress(Path(job.stderr_log), job.start_row, job.rows)
     payload["stdout_tail"] = read_tail(Path(job.stdout_log))
@@ -842,29 +849,61 @@ def public_job(job: WebJob) -> dict[str, Any]:
     }
 
 
+def refresh_result_path(job: WebJob) -> None:
+    if job.result_excel:
+        return
+    result_excel = parse_result_path(Path(job.stdout_log), Path(job.stderr_log))
+    if result_excel:
+        job.result_excel = result_excel
+
+
 def parse_progress(log_path: Path, start_row: int, rows: int) -> dict[str, Any]:
     text = read_text(log_path)
     saved_rows = {int(item) for item in re.findall(r"行\s+(\d+)\s+已保存", text)}
     started_rows = [int(item) for item in re.findall(r"开始处理行\s+(\d+)", text)]
     row_matches = re.findall(r"开始处理行\s+(\d+)\s+供应商=(.*)", text)
     vehicle_matches = re.findall(r"行\s+(\d+)\s+车型\s+(.+?)\s+开始报价", text)
+    current_row = started_rows[-1] if started_rows else None
+    current_row_index = None
+    if current_row is not None:
+        current_row_index = max(1, min(rows, current_row - start_row + 1))
+
+    current_vehicle = ""
+    for row_text, vehicle in vehicle_matches:
+        if current_row is None or int(row_text) == current_row:
+            current_vehicle = vehicle.strip()
+
+    completed_rows = len(saved_rows)
+    progress_units = float(completed_rows)
+    if current_row_index is not None:
+        progress_units = max(progress_units, current_row_index - 0.2)
+    percent = round(min(100, 100 * progress_units / max(rows, 1)), 1)
+    if completed_rows < rows:
+        percent = min(percent, 99.0)
+
     return {
         "start_row": start_row,
         "rows": rows,
-        "current_row": started_rows[-1] if started_rows else None,
+        "current_row": current_row,
+        "current_row_index": current_row_index,
         "current_supplier": row_matches[-1][1].strip() if row_matches else "",
-        "current_vehicle": vehicle_matches[-1][1].strip() if vehicle_matches else "",
-        "saved_rows": len(saved_rows),
+        "current_vehicle": current_vehicle,
+        "saved_rows": completed_rows,
+        "started_rows": len(set(started_rows)),
+        "last_saved_row": max(saved_rows) if saved_rows else None,
         "quote_count": len(re.findall(r"quote_read", text)),
         "failed_rows": len(re.findall(r"row_failed|地址或报价流程失败", text)),
-        "percent": round(min(100, 100 * len(saved_rows) / max(rows, 1)), 1),
+        "percent": percent,
     }
 
 
 def parse_result_path(stdout_log: Path, stderr_log: Path) -> str:
     text = read_text(stdout_log) + "\n" + read_text(stderr_log)
-    matches = re.findall(r"(?:结果文件|运行结束):\s*(.+?\.xlsx)", text)
-    return matches[-1].strip() if matches else ""
+    matches = [item.strip().strip('"') for item in re.findall(r"(?:结果文件|运行结束|输出 Excel):\s*(.+?\.xlsx)", text)]
+    if not matches:
+        return ""
+    existing = [item for item in matches if Path(item).exists()]
+    return existing[-1] if existing else matches[-1]
 
 
 def read_tail(path: Path, limit: int = 7000) -> str:
@@ -875,7 +914,14 @@ def read_tail(path: Path, limit: int = 7000) -> str:
 def read_text(path: Path) -> str:
     if not path.exists():
         return ""
-    return path.read_text(encoding="utf-8", errors="replace")
+    data = path.read_bytes()
+    if not data:
+        return ""
+    candidates: list[tuple[int, int, str]] = []
+    for order, encoding in enumerate(("utf-8", "gb18030", "gbk")):
+        text = data.decode(encoding, errors="replace")
+        candidates.append((text.count("\ufffd"), order, text))
+    return min(candidates, key=lambda item: (item[0], item[1]))[2].lstrip("\ufeff")
 
 
 def friendly_log(stderr_log: Path, stdout_log: Path, error: str = "") -> str:
