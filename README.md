@@ -4,7 +4,7 @@
 
 工具只查询路程和报价，不点击下一步，不下单，不保存货拉拉账号密码。
 
-## 普通用户怎么用
+## 用户使用手册
 
 1. 打开 GitHub Releases。
 2. 下载 `huolala_power.exe`。
@@ -19,7 +19,7 @@
 
 ## 下载哪个文件
 
-普通用户只需要下载 Release 里的：
+用户只需要下载 Release 里的：
 
 ```text
 huolala_power.exe
@@ -119,5 +119,3 @@ python -m PyInstaller --noconfirm --clean --onefile --name huolala_power --distp
 ```text
 release_single/huolala_power.exe
 ```
-
-发布到 GitHub Release 时，只上传这个 exe 给普通用户下载即可。
